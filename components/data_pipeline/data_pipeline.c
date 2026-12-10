@@ -1,0 +1,144 @@
+#include "data_pipeline.h"
+
+#include <string.h>
+#include "freertos/task.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "esp_check.h"
+
+static const char *TAG = "data_pipeline";
+
+#define RB_USB_SIZE      (32 * 256)   /* 256 frames */
+#define RB_WIFI_SIZE     (32 * 512)   /* 512 frames */
+#define RB_STORAGE_SIZE  (32 * 1024)  /* 1024 frames = 32 KB buffer for Flash writes */
+
+static lsm6ds_handle_t s_imu = NULL;
+static uint16_t s_odr_hz = 416;
+static bool s_use_drdy = true;
+static TaskHandle_t s_acq_task = NULL;
+
+static RingbufHandle_t s_rb_usb = NULL;
+static RingbufHandle_t s_rb_wifi = NULL;
+static RingbufHandle_t s_rb_storage = NULL;
+
+static volatile bool s_usb_en = false;
+static volatile bool s_wifi_en = false;
+static volatile bool s_storage_en = false;
+
+static volatile uint32_t s_total_samples = 0;
+static volatile uint32_t s_usb_drops = 0;
+static volatile uint32_t s_wifi_drops = 0;
+static volatile uint32_t s_storage_drops = 0;
+
+static void IRAM_ATTR drdy_isr_cb(void *arg)
+{
+    BaseType_t hp_woken = pdFALSE;
+    if (s_acq_task) {
+        vTaskNotifyGiveFromISR(s_acq_task, &hp_woken);
+        if (hp_woken == pdTRUE) {
+            portYIELD_FROM_ISR();
+        }
+    }
+}
+
+static void imu_acq_task(void *arg)
+{
+    uint16_t seq = 0;
+    lsm6ds_raw_data_t raw;
+    imu_frame_t frame;
+    const TickType_t poll_ticks = pdMS_TO_TICKS((1000 / (s_odr_hz ? s_odr_hz : 416)) ?: 1);
+
+    ESP_LOGI(TAG, "Acquisition task started on Core %d (mode=%s)",
+             xPortGetCoreID(), s_use_drdy ? "DRDY_INT" : "POLL");
+
+    while (1) {
+        if (s_use_drdy) {
+            /* Wait for DRDY interrupt, with timeout fallback so we never stall */
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+        } else {
+            vTaskDelay(poll_ticks);
+        }
+
+        if (lsm6ds_read_raw_6axis(s_imu, &raw) != ESP_OK) {
+            continue;
+        }
+
+        memset(&frame, 0, sizeof(frame));
+        frame.magic[0] = IMU_FRAME_MAGIC_0;
+        frame.magic[1] = IMU_FRAME_MAGIC_1;
+        frame.seq = seq++;
+        frame.timestamp_us = (uint64_t)esp_timer_get_time();
+        memcpy(frame.gyro, raw.gyro, sizeof(frame.gyro));
+        memcpy(frame.accel, raw.accel, sizeof(frame.accel));
+        frame.flags = (s_use_drdy ? IMU_FLAG_DRDY_MODE : 0) |
+                      (s_storage_en ? IMU_FLAG_RECORDING : 0);
+        frame.crc16 = imu_crc16_ccitt((const uint8_t *)&frame, offsetof(imu_frame_t, crc16));
+
+        s_total_samples++;
+
+        if (s_usb_en && s_rb_usb) {
+            if (xRingbufferSend(s_rb_usb, &frame, sizeof(frame), 0) != pdTRUE) {
+                s_usb_drops++;
+            }
+        }
+        if (s_wifi_en && s_rb_wifi) {
+            if (xRingbufferSend(s_rb_wifi, &frame, sizeof(frame), 0) != pdTRUE) {
+                s_wifi_drops++;
+            }
+        }
+        if (s_storage_en && s_rb_storage) {
+            if (xRingbufferSend(s_rb_storage, &frame, sizeof(frame), 0) != pdTRUE) {
+                s_storage_drops++;
+            }
+        }
+    }
+}
+
+esp_err_t data_pipeline_init(lsm6ds_handle_t imu, uint16_t odr_hz, bool use_drdy_int)
+{
+    ESP_RETURN_ON_FALSE(imu, ESP_ERR_INVALID_ARG, TAG, "imu handle is null");
+    s_imu = imu;
+    s_odr_hz = odr_hz;
+    s_use_drdy = use_drdy_int;
+
+    s_rb_usb = xRingbufferCreate(RB_USB_SIZE, RINGBUF_TYPE_BYTEBUF);
+    s_rb_wifi = xRingbufferCreate(RB_WIFI_SIZE, RINGBUF_TYPE_BYTEBUF);
+    s_rb_storage = xRingbufferCreate(RB_STORAGE_SIZE, RINGBUF_TYPE_BYTEBUF);
+
+    ESP_RETURN_ON_FALSE(s_rb_usb && s_rb_wifi && s_rb_storage, ESP_ERR_NO_MEM,
+                        TAG, "failed to create ringbuffers");
+    return ESP_OK;
+}
+
+esp_err_t data_pipeline_start(void)
+{
+    BaseType_t ok = xTaskCreatePinnedToCore(
+        imu_acq_task, "imu_acq", 4096, NULL, configMAX_PRIORITIES - 2, &s_acq_task, 1);
+    ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "failed to create acq task");
+
+    if (s_use_drdy) {
+        ESP_RETURN_ON_ERROR(lsm6ds_register_drdy_isr(s_imu, drdy_isr_cb, NULL),
+                            TAG, "failed to register DRDY ISR");
+    }
+    return ESP_OK;
+}
+
+void data_pipeline_set_usb_stream(bool enable)      { s_usb_en = enable; }
+void data_pipeline_set_wifi_stream(bool enable)     { s_wifi_en = enable; }
+void data_pipeline_set_storage_record(bool enable)  { s_storage_en = enable; }
+
+RingbufHandle_t data_pipeline_get_usb_rb(void)      { return s_rb_usb; }
+RingbufHandle_t data_pipeline_get_wifi_rb(void)     { return s_rb_wifi; }
+RingbufHandle_t data_pipeline_get_storage_rb(void)  { return s_rb_storage; }
+
+void data_pipeline_get_stats(data_pipeline_stats_t *out)
+{
+    if (!out) return;
+    out->total_samples = s_total_samples;
+    out->usb_drops = s_usb_drops;
+    out->wifi_drops = s_wifi_drops;
+    out->storage_drops = s_storage_drops;
+    out->usb_stream_enabled = s_usb_en;
+    out->wifi_stream_enabled = s_wifi_en;
+    out->storage_enabled = s_storage_en;
+}

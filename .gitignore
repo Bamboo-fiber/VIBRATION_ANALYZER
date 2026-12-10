@@ -1,0 +1,18 @@
+# WorkBuddy 项目数据（会话记忆、工作日志等）
+.workbuddy/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# ESP-IDF 构建产物
+build/
+sdkconfig
+sdkconfig.old
+managed_components/
+dependencies.lock
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.swp

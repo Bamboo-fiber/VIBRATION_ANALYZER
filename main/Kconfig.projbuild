@@ -1,0 +1,112 @@
+menu "IMU DAQ Configuration"
+
+    menu "LSM6DS IMU Hardware & SPI"
+        choice IMU_CHIP_MODEL
+            prompt "LSM6DS Chip Model"
+            default IMU_CHIP_LSM6DSO
+            help
+                Select the ST LSM6DS 6-axis IMU chip model connected via 4-wire SPI.
+
+            config IMU_CHIP_LSM6DSO
+                bool "LSM6DSO (WHO_AM_I = 0x6C)"
+            config IMU_CHIP_LSM6DS3
+                bool "LSM6DS3 (WHO_AM_I = 0x69)"
+            config IMU_CHIP_LSM6DSV
+                bool "LSM6DSV (WHO_AM_I = 0x70)"
+        endchoice
+
+        config IMU_SPI_MOSI_GPIO
+            int "SPI MOSI GPIO"
+            default 11
+            range 0 48
+
+        config IMU_SPI_MISO_GPIO
+            int "SPI MISO GPIO"
+            default 13
+            range 0 48
+
+        config IMU_SPI_SCLK_GPIO
+            int "SPI SCLK GPIO"
+            default 12
+            range 0 48
+
+        config IMU_SPI_CS_GPIO
+            int "SPI CS GPIO"
+            default 10
+            range 0 48
+
+        config IMU_INT1_GPIO
+            int "IMU INT1 (DRDY) GPIO (-1 to use polling)"
+            default 14
+            range -1 48
+
+        config IMU_SPI_CLOCK_MHZ
+            int "SPI Clock Frequency (MHz)"
+            default 10
+            range 1 10
+
+        config IMU_ODR_HZ
+            int "Output Data Rate (Hz: 104, 208, 416, 833, 1666)"
+            default 416
+            help
+                Supported ODR values: 104, 208, 416, 833, 1666 Hz.
+                Unsupported values fall back to 416 Hz.
+
+        config IMU_ACCEL_FS_G
+            int "Accelerometer Full Scale (g: 2, 4, 8, 16)"
+            default 8
+
+        config IMU_GYRO_FS_DPS
+            int "Gyroscope Full Scale (dps: 250, 500, 1000, 2000)"
+            default 2000
+    endmenu
+
+    menu "Real-time Transport (USB & Wi-Fi UDP)"
+        config IMU_USB_STREAM_DEFAULT_ON
+            bool "Enable USB binary streaming on boot"
+            default n
+
+        config IMU_WIFI_ENABLE
+            bool "Enable Wi-Fi UDP Streaming"
+            default y
+
+        config IMU_WIFI_SSID
+            string "Wi-Fi SSID"
+            default "MyWiFiSSID"
+            depends on IMU_WIFI_ENABLE
+
+        config IMU_WIFI_PASSWORD
+            string "Wi-Fi Password"
+            default "MyWiFiPassword"
+            depends on IMU_WIFI_ENABLE
+
+        config IMU_UDP_TARGET_IP
+            string "UDP Target Host IP"
+            default "192.168.1.100"
+            depends on IMU_WIFI_ENABLE
+
+        config IMU_UDP_TARGET_PORT
+            int "UDP Target Port"
+            default 5005
+            range 1 65535
+            depends on IMU_WIFI_ENABLE
+
+        config IMU_UDP_BATCH_FRAMES
+            int "Frames per UDP datagram"
+            default 20
+            range 1 40
+            depends on IMU_WIFI_ENABLE
+    endmenu
+
+    menu "Local Storage (Internal Flash LittleFS)"
+        config IMU_STORAGE_MOUNT_POINT
+            string "LittleFS mount point"
+            default "/storage"
+
+        config IMU_STORAGE_FLUSH_BYTES
+            int "Write buffer flush threshold (bytes)"
+            default 4096
+            range 512 16384
+    endmenu
+
+endmenu
