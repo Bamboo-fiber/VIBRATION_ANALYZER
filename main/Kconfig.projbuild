@@ -36,9 +36,12 @@ menu "IMU DAQ Configuration"
             range 0 48
 
         config IMU_INT1_GPIO
-            int "IMU INT1 (DRDY) GPIO (-1 to use polling)"
-            default 14
+            int "IMU INT1 (DRDY) GPIO (-1 when the board has no INT wire)"
+            default -1
             range -1 48
+            help
+                This board is wired with six lines only (power, ground, and 4-wire SPI).
+                Leave this at -1 so samples are read from the sensor FIFO.
 
         config IMU_SPI_CLOCK_MHZ
             int "SPI Clock Frequency (MHz)"
@@ -46,11 +49,12 @@ menu "IMU DAQ Configuration"
             range 1 10
 
         config IMU_ODR_HZ
-            int "Output Data Rate (Hz: 104, 208, 416, 833, 1666)"
+            int "Output Data Rate (Hz: 104, 208, 416, 833, 1666, 3332, 6664)"
             default 416
             help
-                Supported ODR values: 104, 208, 416, 833, 1666 Hz.
-                Unsupported values fall back to 416 Hz.
+                Supported ODR values: 104, 208, 416, 833, 1666, 3332, 6664 Hz.
+                3332 Hz and 6664 Hz are the LSM6DSO 3.33 kHz and 6.66 kHz steps.
+                Any other value is rejected at startup.
 
         config IMU_ACCEL_FS_G
             int "Accelerometer Full Scale (g: 2, 4, 8, 16)"
@@ -68,7 +72,7 @@ menu "IMU DAQ Configuration"
 
         config IMU_WIFI_ENABLE
             bool "Enable Wi-Fi UDP Streaming"
-            default y
+            default n
 
         config IMU_WIFI_SSID
             string "Wi-Fi SSID"

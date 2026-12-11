@@ -10,6 +10,8 @@
 static const char *TAG = "usb_stream";
 static volatile bool s_enabled = false;
 
+#define USB_CHUNK_BYTES  2048
+
 static void usb_stream_task(void *arg)
 {
     RingbufHandle_t rb = data_pipeline_get_usb_rb();
@@ -17,7 +19,9 @@ static void usb_stream_task(void *arg)
 
     while (1) {
         size_t item_size = 0;
-        uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(rb, &item_size, pdMS_TO_TICKS(50), 512);
+        /* Each ring item is already one compact packet (<= 2 KB). */
+        uint8_t *data = (uint8_t *)xRingbufferReceiveUpTo(
+            rb, &item_size, pdMS_TO_TICKS(20), USB_CHUNK_BYTES);
         if (data && item_size > 0) {
             if (s_enabled) {
                 fwrite(data, 1, item_size, stdout);

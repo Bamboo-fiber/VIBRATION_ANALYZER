@@ -175,7 +175,7 @@ esp_err_t flash_logger_list_files(void)
     printf("Storage: %u / %u KB used\n", (unsigned)(used / 1024), (unsigned)(total / 1024));
 
     struct dirent *ent;
-    char fullpath[128];
+    char fullpath[320];
     struct stat st;
     while ((ent = readdir(dir)) != NULL) {
         snprintf(fullpath, sizeof(fullpath), "%s/%s", s_mount_point, ent->d_name);

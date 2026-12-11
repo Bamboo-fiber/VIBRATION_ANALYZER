@@ -27,6 +27,23 @@ typedef struct __attribute__((packed)) {
 
 _Static_assert(sizeof(imu_frame_t) == 32, "imu_frame_t must be 32 bytes");
 
+/* Compact USB live packet: 16-byte header + count * 12-byte samples.
+ * Sample order is gyro xyz then accel xyz, little-endian int16.
+ * Flash recordings stay on imu_frame_t. */
+#define IMU_USB_MAGIC_0     0xA5
+#define IMU_USB_MAGIC_1     0x5A
+#define IMU_USB_HDR_SIZE    16
+#define IMU_USB_SAMPLE_BYTES 12
+
+typedef struct __attribute__((packed)) {
+    uint8_t  magic[2];
+    uint16_t count;
+    uint64_t t0_us;
+    uint32_t period_us;
+} imu_usb_hdr_t;
+
+_Static_assert(sizeof(imu_usb_hdr_t) == IMU_USB_HDR_SIZE, "imu_usb_hdr_t must be 16 bytes");
+
 static inline uint16_t imu_crc16_ccitt(const uint8_t *data, size_t len)
 {
     uint16_t crc = 0xFFFF;
