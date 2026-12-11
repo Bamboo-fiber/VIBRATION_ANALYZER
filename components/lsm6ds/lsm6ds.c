@@ -10,12 +10,24 @@
 static const char *TAG = "lsm6ds";
 
 /* Common LSM6DS register addresses */
+#define REG_FIFO_CTRL3      0x09  /* BDR_GY[3:0] | BDR_XL[3:0] */
+#define REG_FIFO_CTRL4      0x0A  /* FIFO_MODE[2:0] */
 #define REG_INT1_CTRL       0x0D
 #define REG_WHO_AM_I        0x0F
 #define REG_CTRL1_XL        0x10
 #define REG_CTRL2_G         0x11
 #define REG_CTRL3_C         0x12
 #define REG_OUTX_L_G        0x22  /* 6 bytes gyro (0x22..0x27) + 6 bytes accel (0x28..0x2D) */
+#define REG_FIFO_STATUS1    0x3A  /* DIFF_FIFO[7:0] */
+#define REG_FIFO_STATUS2    0x3B  /* DIFF_FIFO[9:8] in bits [1:0] */
+#define REG_FIFO_DATA_TAG   0x78  /* tag + 6 data bytes; address wraps to the next word */
+
+#define FIFO_MODE_BYPASS        0x00
+#define FIFO_MODE_CONTINUOUS    0x06
+#define FIFO_TAG_GYRO           0x01
+#define FIFO_TAG_XL             0x02
+#define FIFO_WORD_BYTES         7
+#define FIFO_BURST_WORDS        8   /* 56 bytes, under the SPI DMA limit */
 
 #define SPI_READ_BIT        0x80
 
@@ -38,6 +50,11 @@ struct lsm6ds_dev_s {
     lsm6ds_drdy_cb_t drdy_cb;
     void *drdy_arg;
     bool isr_installed;
+    bool fifo_enabled;
+    bool have_g;
+    bool have_a;
+    int16_t pend_g[3];
+    int16_t pend_a[3];
 };
 
 static uint8_t expected_who_am_i(lsm6ds_model_t model)
@@ -50,7 +67,8 @@ static uint8_t expected_who_am_i(lsm6ds_model_t model)
     }
 }
 
-static uint8_t encode_odr(uint16_t odr_hz)
+/* Returns the ODR[3:0] code, or -1 if the rate is not a datasheet step. */
+static int encode_odr(uint16_t odr_hz)
 {
     switch (odr_hz) {
     case 104:  return 0x04;
@@ -58,7 +76,9 @@ static uint8_t encode_odr(uint16_t odr_hz)
     case 416:  return 0x06;
     case 833:  return 0x07;
     case 1666: return 0x08;
-    default:   return 0x06; /* Default 416 Hz */
+    case 3332: return 0x09; /* 3.33 kHz */
+    case 6664: return 0x0A; /* 6.66 kHz */
+    default:   return -1;
     }
 }
 
@@ -108,11 +128,11 @@ static esp_err_t lsm6ds_write_reg(lsm6ds_handle_t dev, uint8_t reg, uint8_t val)
 
 static esp_err_t lsm6ds_read_regs(lsm6ds_handle_t dev, uint8_t reg, uint8_t *buf, size_t len)
 {
-    if (len == 0 || len > 32) {
+    if (len == 0 || len > 64) {
         return ESP_ERR_INVALID_ARG;
     }
-    uint8_t tx[33] = {0};
-    uint8_t rx[33] = {0};
+    uint8_t tx[65] = {0};
+    uint8_t rx[65] = {0};
     tx[0] = reg | SPI_READ_BIT;
 
     spi_transaction_t t = {
@@ -154,7 +174,7 @@ esp_err_t lsm6ds_init(const lsm6ds_config_t *cfg, lsm6ds_handle_t *out_handle)
         .sclk_io_num = cfg->sclk_gpio,
         .quadwp_io_num = -1,
         .quadhd_io_num = -1,
-        .max_transfer_sz = 64,
+        .max_transfer_sz = 128,
     };
 
     esp_err_t ret = spi_bus_initialize(cfg->spi_host, &buscfg, SPI_DMA_CH_AUTO);
@@ -202,7 +222,12 @@ esp_err_t lsm6ds_init(const lsm6ds_config_t *cfg, lsm6ds_handle_t *out_handle)
     ESP_ERROR_CHECK(lsm6ds_write_reg(dev, REG_CTRL3_C, CTRL3_C_BDU | CTRL3_C_IF_INC));
 
     /* Configure Accelerometer and Gyroscope ODR & FS */
-    uint8_t odr_code = encode_odr(cfg->odr_hz);
+    int odr_code = encode_odr(cfg->odr_hz);
+    if (odr_code < 0) {
+        ESP_LOGE(TAG, "unsupported ODR %u Hz", cfg->odr_hz);
+        lsm6ds_deinit(dev);
+        return ESP_ERR_INVALID_ARG;
+    }
     uint8_t xl_fs = encode_accel_fs(cfg->model, cfg->accel_fs_g);
     uint8_t g_fs = encode_gyro_fs(cfg->gyro_fs_dps);
 
@@ -211,6 +236,16 @@ esp_err_t lsm6ds_init(const lsm6ds_config_t *cfg, lsm6ds_handle_t *out_handle)
 
     ESP_ERROR_CHECK(lsm6ds_write_reg(dev, REG_CTRL1_XL, ctrl1_xl));
     ESP_ERROR_CHECK(lsm6ds_write_reg(dev, REG_CTRL2_G, ctrl2_g));
+
+    /* LSM6DSO tagged FIFO: batch both sensors at the same ODR, no INT pin required. */
+    if (cfg->model == LSM6DS_MODEL_DSO) {
+        uint8_t bdr = (uint8_t)(((unsigned)odr_code << 4) | (unsigned)odr_code);
+        ESP_ERROR_CHECK(lsm6ds_write_reg(dev, REG_FIFO_CTRL4, FIFO_MODE_BYPASS));
+        ESP_ERROR_CHECK(lsm6ds_write_reg(dev, REG_FIFO_CTRL3, bdr));
+        ESP_ERROR_CHECK(lsm6ds_write_reg(dev, REG_FIFO_CTRL4, FIFO_MODE_CONTINUOUS));
+        dev->fifo_enabled = true;
+        ESP_LOGI(TAG, "FIFO continuous mode, BDR=%u Hz", cfg->odr_hz);
+    }
 
     /* Route DRDY to INT1 if enabled */
     if (cfg->int1_gpio >= 0) {
@@ -274,6 +309,71 @@ esp_err_t lsm6ds_read_raw_6axis(lsm6ds_handle_t handle, lsm6ds_raw_data_t *out)
     out->accel[2] = (int16_t)((raw[11] << 8) | raw[10]);
 
     return ESP_OK;
+}
+
+static void store_xyz(int16_t dst[3], const uint8_t *p)
+{
+    dst[0] = (int16_t)((p[1] << 8) | p[0]);
+    dst[1] = (int16_t)((p[3] << 8) | p[2]);
+    dst[2] = (int16_t)((p[5] << 8) | p[4]);
+}
+
+bool lsm6ds_fifo_is_enabled(lsm6ds_handle_t handle)
+{
+    return handle && handle->fifo_enabled;
+}
+
+int lsm6ds_fifo_read(lsm6ds_handle_t handle, lsm6ds_raw_data_t *out, int max_out)
+{
+    if (!handle || !handle->fifo_enabled || !out || max_out <= 0) {
+        return -ESP_ERR_INVALID_ARG;
+    }
+
+    int produced = 0;
+    while (produced < max_out) {
+        uint8_t st[2];
+        if (lsm6ds_read_regs(handle, REG_FIFO_STATUS1, st, sizeof(st)) != ESP_OK) {
+            return produced > 0 ? produced : -ESP_FAIL;
+        }
+        int level = (int)(((st[1] & 0x03) << 8) | st[0]);
+        if (level <= 0) {
+            break;
+        }
+
+        int words = level;
+        int need = (max_out - produced) * 2 + 2;
+        if (words > FIFO_BURST_WORDS) {
+            words = FIFO_BURST_WORDS;
+        }
+        if (words > need) {
+            words = need;
+        }
+
+        uint8_t buf[FIFO_BURST_WORDS * FIFO_WORD_BYTES];
+        if (lsm6ds_read_regs(handle, REG_FIFO_DATA_TAG, buf, (size_t)words * FIFO_WORD_BYTES) != ESP_OK) {
+            return produced > 0 ? produced : -ESP_FAIL;
+        }
+
+        for (int w = 0; w < words && produced < max_out; w++) {
+            const uint8_t *word = buf + (w * FIFO_WORD_BYTES);
+            uint8_t tag = (uint8_t)((word[0] >> 3) & 0x1F);
+            if (tag == FIFO_TAG_GYRO) {
+                store_xyz(handle->pend_g, word + 1);
+                handle->have_g = true;
+            } else if (tag == FIFO_TAG_XL) {
+                store_xyz(handle->pend_a, word + 1);
+                handle->have_a = true;
+            }
+            if (handle->have_g && handle->have_a) {
+                memcpy(out[produced].gyro, handle->pend_g, sizeof(handle->pend_g));
+                memcpy(out[produced].accel, handle->pend_a, sizeof(handle->pend_a));
+                produced++;
+                handle->have_g = false;
+                handle->have_a = false;
+            }
+        }
+    }
+    return produced;
 }
 
 float lsm6ds_accel_lsb_to_g(lsm6ds_handle_t handle)

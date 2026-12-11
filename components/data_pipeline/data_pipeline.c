@@ -8,9 +8,10 @@
 
 static const char *TAG = "data_pipeline";
 
-#define RB_USB_SIZE      (32 * 256)   /* 256 frames */
-#define RB_WIFI_SIZE     (32 * 512)   /* 512 frames */
-#define RB_STORAGE_SIZE  (32 * 1024)  /* 1024 frames = 32 KB buffer for Flash writes */
+#define RB_USB_SIZE      (32 * 4096)  /* 4096 frames: ~0.6 s at 6664 Hz */
+#define RB_WIFI_SIZE     (32 * 512)    /* 512 frames */
+#define RB_STORAGE_SIZE  (32 * 1024)   /* 1024 frames = 32 KB buffer for Flash writes */
+#define FIFO_BATCH       32
 
 static lsm6ds_handle_t s_imu = NULL;
 static uint16_t s_odr_hz = 416;
@@ -41,17 +42,68 @@ static void IRAM_ATTR drdy_isr_cb(void *arg)
     }
 }
 
+static uint16_t s_seq = 0;
+
+static void publish_sample(const lsm6ds_raw_data_t *raw, uint64_t timestamp_us, bool drdy_mode)
+{
+    imu_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.magic[0] = IMU_FRAME_MAGIC_0;
+    frame.magic[1] = IMU_FRAME_MAGIC_1;
+    frame.seq = s_seq++;
+    frame.timestamp_us = timestamp_us;
+    memcpy(frame.gyro, raw->gyro, sizeof(frame.gyro));
+    memcpy(frame.accel, raw->accel, sizeof(frame.accel));
+    frame.flags = (drdy_mode ? IMU_FLAG_DRDY_MODE : 0) |
+                  (s_storage_en ? IMU_FLAG_RECORDING : 0);
+    frame.crc16 = imu_crc16_ccitt((const uint8_t *)&frame, offsetof(imu_frame_t, crc16));
+
+    s_total_samples++;
+
+    if (s_usb_en && s_rb_usb) {
+        if (xRingbufferSend(s_rb_usb, &frame, sizeof(frame), 0) != pdTRUE) {
+            s_usb_drops++;
+        }
+    }
+    if (s_wifi_en && s_rb_wifi) {
+        if (xRingbufferSend(s_rb_wifi, &frame, sizeof(frame), 0) != pdTRUE) {
+            s_wifi_drops++;
+        }
+    }
+    if (s_storage_en && s_rb_storage) {
+        if (xRingbufferSend(s_rb_storage, &frame, sizeof(frame), 0) != pdTRUE) {
+            s_storage_drops++;
+        }
+    }
+}
+
 static void imu_acq_task(void *arg)
 {
-    uint16_t seq = 0;
-    lsm6ds_raw_data_t raw;
-    imu_frame_t frame;
+    const bool use_fifo = !s_use_drdy && lsm6ds_fifo_is_enabled(s_imu);
     const TickType_t poll_ticks = pdMS_TO_TICKS((1000 / (s_odr_hz ? s_odr_hz : 416)) ?: 1);
+    const uint32_t period_us = s_odr_hz ? (1000000u / s_odr_hz) : 2404u;
 
     ESP_LOGI(TAG, "Acquisition task started on Core %d (mode=%s)",
-             xPortGetCoreID(), s_use_drdy ? "DRDY_INT" : "POLL");
+             xPortGetCoreID(), s_use_drdy ? "DRDY_INT" : (use_fifo ? "FIFO_POLL" : "POLL"));
+
+    lsm6ds_raw_data_t batch[FIFO_BATCH];
 
     while (1) {
+        if (use_fifo) {
+            int n = lsm6ds_fifo_read(s_imu, batch, FIFO_BATCH);
+            if (n <= 0) {
+                vTaskDelay(1);
+                continue;
+            }
+            uint64_t now = (uint64_t)esp_timer_get_time();
+            for (int i = 0; i < n; i++) {
+                uint64_t age = (uint64_t)(n - 1 - i) * period_us;
+                uint64_t ts = (now > age) ? (now - age) : 0;
+                publish_sample(&batch[i], ts, false);
+            }
+            continue;
+        }
+
         if (s_use_drdy) {
             /* Wait for DRDY interrupt, with timeout fallback so we never stall */
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
@@ -59,38 +111,11 @@ static void imu_acq_task(void *arg)
             vTaskDelay(poll_ticks);
         }
 
+        lsm6ds_raw_data_t raw;
         if (lsm6ds_read_raw_6axis(s_imu, &raw) != ESP_OK) {
             continue;
         }
-
-        memset(&frame, 0, sizeof(frame));
-        frame.magic[0] = IMU_FRAME_MAGIC_0;
-        frame.magic[1] = IMU_FRAME_MAGIC_1;
-        frame.seq = seq++;
-        frame.timestamp_us = (uint64_t)esp_timer_get_time();
-        memcpy(frame.gyro, raw.gyro, sizeof(frame.gyro));
-        memcpy(frame.accel, raw.accel, sizeof(frame.accel));
-        frame.flags = (s_use_drdy ? IMU_FLAG_DRDY_MODE : 0) |
-                      (s_storage_en ? IMU_FLAG_RECORDING : 0);
-        frame.crc16 = imu_crc16_ccitt((const uint8_t *)&frame, offsetof(imu_frame_t, crc16));
-
-        s_total_samples++;
-
-        if (s_usb_en && s_rb_usb) {
-            if (xRingbufferSend(s_rb_usb, &frame, sizeof(frame), 0) != pdTRUE) {
-                s_usb_drops++;
-            }
-        }
-        if (s_wifi_en && s_rb_wifi) {
-            if (xRingbufferSend(s_rb_wifi, &frame, sizeof(frame), 0) != pdTRUE) {
-                s_wifi_drops++;
-            }
-        }
-        if (s_storage_en && s_rb_storage) {
-            if (xRingbufferSend(s_rb_storage, &frame, sizeof(frame), 0) != pdTRUE) {
-                s_storage_drops++;
-            }
-        }
+        publish_sample(&raw, (uint64_t)esp_timer_get_time(), s_use_drdy);
     }
 }
 
