@@ -14,6 +14,8 @@
 3. 串口控制台：发送固件命令（status / stream usb on / start rec.bin …）。
 
 帧格式（固件 components/data_pipeline/include/imu_packet.h）
+USB 实时流是紧凑包：16 字节头（0xA5 0x5A、样本数、起始时间、采样周期）
+后面每样本 12 字节 int16 陀螺 xyz + 加速度 xyz。Flash / UDP 仍是 32 字节帧：
     0   magic    2B   0xAA 0x55
     2   seq      2B   滚动序号
     4   ts_us    8B   esp_timer 时间戳
@@ -55,6 +57,10 @@ import numpy as np
 
 FRAME_SIZE = 32
 MAGIC = b"\xAA\x55"
+USB_MAGIC = b"\xA5\x5A"
+USB_HDR_SIZE = 16
+USB_SAMPLE_BYTES = 12
+USB_MAX_COUNT = (2048 - USB_HDR_SIZE) // USB_SAMPLE_BYTES
 FRAME_FMT = "<2sHQhhh hhhHHI".replace(" ", "")   # 32 字节
 
 # 量程 → LSB（LSM6DS 系列手册值）
@@ -114,6 +120,49 @@ def parse_buffer(buf):
             buf = buf[FRAME_SIZE:]
         else:
             buf = buf[2:]          # 假帧头，跳过继续找
+
+
+def parse_stream(buf, seq):
+    """USB 紧凑包和旧 32 字节帧都能解。紧凑包没有序号，用 seq 连续编号。"""
+    frames = []
+    buf = bytes(buf)
+    while buf:
+        i_old = buf.find(MAGIC)
+        i_new = buf.find(USB_MAGIC)
+        if i_old < 0 and i_new < 0:
+            tail = buf[-1:] if buf[-1:] in (b"\xAA", b"\xA5") else b""
+            return frames, tail, seq
+        if i_new >= 0 and (i_old < 0 or i_new <= i_old):
+            if i_new:
+                buf = buf[i_new:]
+            if len(buf) < USB_HDR_SIZE:
+                return frames, buf, seq
+            count, t0, period = struct.unpack_from("<HQI", buf, 2)
+            if count == 0 or count > USB_MAX_COUNT:
+                buf = buf[2:]
+                continue
+            need = USB_HDR_SIZE + count * USB_SAMPLE_BYTES
+            if len(buf) < need:
+                return frames, buf, seq
+            payload = buf[USB_HDR_SIZE:need]
+            for i in range(count):
+                gx, gy, gz, ax, ay, az = struct.unpack_from("<6h", payload, i * USB_SAMPLE_BYTES)
+                frames.append((((seq + i) & 0xFFFF), t0 + i * period,
+                               (ax, ay, az), (gx, gy, gz), 0))
+            seq = (seq + count) & 0xFFFF
+            buf = buf[need:]
+        else:
+            if i_old:
+                buf = buf[i_old:]
+            if len(buf) < FRAME_SIZE:
+                return frames, buf, seq
+            f = parse_frame(buf[:FRAME_SIZE])
+            if f is None:
+                buf = buf[2:]
+                continue
+            frames.append(f)
+            buf = buf[FRAME_SIZE:]
+    return frames, b"", seq
 
 
 # ------------------------------------------------------------ 工程与配置 --
@@ -404,6 +453,7 @@ class SerialSource(Source):
     def __init__(self, link, sink, text_out=None):
         super().__init__(sink, text_out)
         self.link = link
+        self._seq = 0
 
     def run(self):
         buf = bytearray()
@@ -418,10 +468,13 @@ class SerialSource(Source):
                 time.sleep(0.005)       # COM 句柄无超时，空读不能忙等
                 continue
             buf.extend(chunk)
-            frames, rest = parse_buffer(buf)
+            frames, rest, self._seq = parse_stream(buf, self._seq)
             buf = bytearray(rest)
             self.deliver(frames)
-            # 夹杂的 ASCII 文本（固件 printf）转给控制台
+            # 二进制采样里偶发可打印字节，只有大半是文本才送给控制台
+            textish = sum(1 for b in chunk if b in (9, 10, 13) or 32 <= b < 127)
+            if textish * 4 < len(chunk) * 3:
+                continue
             try:
                 s = chunk.decode("utf-8", "ignore")
             except Exception:                           # noqa: BLE001
@@ -870,10 +923,11 @@ class ImuStudio(tk.Tk):
             sl = slice(None)
         for k in CH_KEYS:
             self.lines[k].set_data(tt, data[k][mask][sl])
-        for ax in (self.ax_a, self.ax_g):
-            ax.relim()
-            ax.autoscale_view(scalex=False)
+        afs = float(self.accel_fs.get() or 8)
+        gfs = float(self.gyro_fs.get() or 2000)
         self.ax_a.set_xlim(float(tt[0]), float(max(tt[-1], tt[0] + 1e-3)))
+        self.ax_a.set_ylim(-afs * 1.05, afs * 1.05)
+        self.ax_g.set_ylim(-gfs * 1.05, gfs * 1.05)
         self.canvas.draw_idle()
 
         for k in CH_KEYS:
