@@ -17,9 +17,12 @@ static const char *TAG = "data_pipeline";
 #define USB_BATCH_US     20000
 
 static lsm6ds_handle_t s_imu = NULL;
-static uint16_t s_odr_hz = 416;
+static volatile uint16_t s_odr_hz = 416;
 static bool s_use_drdy = true;
 static TaskHandle_t s_acq_task = NULL;
+/* Set while the sensor is being reconfigured; the acquisition task parks until
+ * it clears, so it never reads a sample that straddles two configurations. */
+static volatile bool s_reconfig = false;
 
 static RingbufHandle_t s_rb_usb = NULL;
 static RingbufHandle_t s_rb_wifi = NULL;
@@ -138,13 +141,27 @@ static void publish_sample(const lsm6ds_raw_data_t *raw, uint64_t timestamp_us,
 static void imu_acq_task(void *arg)
 {
     const bool use_fifo = !s_use_drdy && lsm6ds_fifo_is_enabled(s_imu);
-    const TickType_t poll_ticks = pdMS_TO_TICKS((1000 / (s_odr_hz ? s_odr_hz : 416)) ?: 1);
-    const uint32_t period_us = s_odr_hz ? (1000000u / s_odr_hz) : 2404u;
 
     ESP_LOGI(TAG, "Acquisition task started on Core %d (mode=%s)",
              xPortGetCoreID(), s_use_drdy ? "DRDY_INT" : (use_fifo ? "FIFO_POLL" : "POLL"));
 
     while (1) {
+        /* Reconfiguration in progress: drop whatever was half-assembled and
+         * wait. The new ODR / range takes effect on the next iteration. */
+        if (s_reconfig) {
+            s_usb_count = 0;
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
+        /* ODR can change at runtime, so both values are re-read every loop. */
+        const uint16_t odr_hz = s_odr_hz ? s_odr_hz : 416;
+        const uint32_t period_us = 1000000u / odr_hz;
+        TickType_t poll_ticks = pdMS_TO_TICKS(1000 / odr_hz);
+        if (poll_ticks == 0) {
+            poll_ticks = 1;
+        }
+
         if (use_fifo) {
             int n = lsm6ds_fifo_read(s_imu, s_fifo_batch, FIFO_BATCH);
             if (n <= 0) {
@@ -226,4 +243,31 @@ void data_pipeline_get_stats(data_pipeline_stats_t *out)
     out->usb_stream_enabled = s_usb_en;
     out->wifi_stream_enabled = s_wifi_en;
     out->storage_enabled = s_storage_en;
+}
+
+esp_err_t data_pipeline_apply_config(uint16_t odr_hz, uint8_t accel_fs_g,
+                                     uint16_t gyro_fs_dps)
+{
+    ESP_RETURN_ON_FALSE(s_imu, ESP_ERR_INVALID_STATE, TAG, "pipeline not initialised");
+
+    /* Park the acquisition task so it cannot read a sample that straddles the
+     * register rewrite. 10 ms is far longer than one FIFO drain. */
+    s_reconfig = true;
+    vTaskDelay(pdMS_TO_TICKS(10));
+
+    esp_err_t ret = lsm6ds_apply_config(s_imu, odr_hz, accel_fs_g, gyro_fs_dps);
+    if (ret == ESP_OK) {
+        s_odr_hz = odr_hz;
+        s_usb_count = 0;          /* never emit a packet mixing two configs */
+        s_seq = 0;
+    }
+
+    s_reconfig = false;
+    return ret;
+}
+
+void data_pipeline_get_config(uint16_t *odr_hz, uint8_t *accel_fs_g,
+                              uint16_t *gyro_fs_dps)
+{
+    lsm6ds_get_config(s_imu, odr_hz, accel_fs_g, gyro_fs_dps);
 }

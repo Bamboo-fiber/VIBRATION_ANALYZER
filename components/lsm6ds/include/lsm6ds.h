@@ -53,6 +53,16 @@ int lsm6ds_fifo_read(lsm6ds_handle_t handle, lsm6ds_raw_data_t *out, int max_out
 float lsm6ds_accel_lsb_to_g(lsm6ds_handle_t handle);
 float lsm6ds_gyro_lsb_to_dps(lsm6ds_handle_t handle);
 
+/* Runtime reconfiguration: rewrite ODR / full-scale registers in place, without
+ * re-initialising the SPI bus or rebooting. The FIFO is flushed so no sample
+ * taken with the old range reaches the host. Invalid values are rejected. */
+esp_err_t lsm6ds_apply_config(lsm6ds_handle_t handle, uint16_t odr_hz,
+                              uint8_t accel_fs_g, uint16_t gyro_fs_dps);
+
+/* Read back what is currently configured. Any pointer may be NULL. */
+void lsm6ds_get_config(lsm6ds_handle_t handle, uint16_t *odr_hz,
+                       uint8_t *accel_fs_g, uint16_t *gyro_fs_dps);
+
 #ifdef __cplusplus
 }
 #endif
