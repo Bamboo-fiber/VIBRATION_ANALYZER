@@ -20,7 +20,7 @@ static const char *TAG = "main";
 /* Firmware identity. Bump FW_VERSION whenever the firmware changes; the build
  * timestamp comes from the compiler so every rebuild is distinguishable. The
  * host reads this over serial to confirm which firmware is actually flashed. */
-#define FW_VERSION  "2.3.3"
+#define FW_VERSION  "2.3.4"
 #define FW_BUILD    __DATE__ " " __TIME__
 
 static void fw_print(void)
