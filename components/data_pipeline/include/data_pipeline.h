@@ -35,6 +35,15 @@ RingbufHandle_t data_pipeline_get_storage_rb(void);
 
 void data_pipeline_get_stats(data_pipeline_stats_t *out);
 
+/* Runtime reconfiguration. Parks the acquisition task, rewrites the sensor
+ * registers, then resumes. No rebuild and no reflash required. */
+esp_err_t data_pipeline_apply_config(uint16_t odr_hz, uint8_t accel_fs_g,
+                                     uint16_t gyro_fs_dps);
+
+/* Read back the configuration currently active in the sensor. */
+void data_pipeline_get_config(uint16_t *odr_hz, uint8_t *accel_fs_g,
+                              uint16_t *gyro_fs_dps);
+
 #ifdef __cplusplus
 }
 #endif
