@@ -17,6 +17,17 @@
 
 static const char *TAG = "main";
 
+/* Firmware identity. Bump FW_VERSION whenever the firmware changes; the build
+ * timestamp comes from the compiler so every rebuild is distinguishable. The
+ * host reads this over serial to confirm which firmware is actually flashed. */
+#define FW_VERSION  "2.3.3"
+#define FW_BUILD    __DATE__ " " __TIME__
+
+static void fw_print(void)
+{
+    printf("VER fw=%s build=" FW_BUILD "\r\n", FW_VERSION);
+}
+
 /* ------------------------------------------------------------------ *
  * Runtime configuration, persisted in NVS.
  *
@@ -151,6 +162,7 @@ static void cfg_print(void)
     printf("WIFI en=%u ssid=%s ip=%s port=%u batch=%u conn=%u\r\n",
            (unsigned)s_w_en, s_w_ssid, s_w_ip, (unsigned)s_w_port,
            (unsigned)s_w_batch, (unsigned)wifi_udp_is_connected());
+    fw_print();
 }
 
 static bool cfg_apply(void)
@@ -479,6 +491,7 @@ static void print_help(void)
            "  rm <filename>          Remove stored file\n"
            "  dump <filename>        Dump binary file to stdout\n"
            "  status                 Show pipeline statistics\n"
+           "  ver                    Show firmware version and build time\n"
            "  help                   Show this help\n"
            "\n"
            "cfg changes take effect immediately and are stored in NVS,\n"
@@ -533,6 +546,8 @@ static void handle_command(char *line)
                st.usb_stream_enabled ? "ON" : "OFF", (unsigned long)st.usb_drops,
                st.wifi_stream_enabled ? "ON" : "OFF", wifi_udp_is_connected(), (unsigned long)st.wifi_drops,
                st.storage_enabled ? "ON" : "OFF", (unsigned long)st.storage_drops);
+    } else if (strcmp(line, "ver") == 0) {
+        fw_print();
     } else if (strcmp(line, "help") == 0) {
         print_help();
     } else {
@@ -556,6 +571,7 @@ static void cmd_console_task(void *arg)
 void app_main(void)
 {
     ESP_LOGI(TAG, "Starting ESP32-S3 6-Axis IMU DAQ");
+    fw_print();
 
     /* 1. NVS & Network base */
     esp_err_t ret = nvs_flash_init();
