@@ -45,6 +45,7 @@ struct lsm6ds_dev_s {
     spi_host_device_t spi_host;
     int int1_gpio;
     lsm6ds_model_t model;
+    uint16_t odr_hz;
     uint8_t accel_fs_g;
     uint16_t gyro_fs_dps;
     lsm6ds_drdy_cb_t drdy_cb;
@@ -165,6 +166,7 @@ esp_err_t lsm6ds_init(const lsm6ds_config_t *cfg, lsm6ds_handle_t *out_handle)
     dev->spi_host = cfg->spi_host;
     dev->int1_gpio = cfg->int1_gpio;
     dev->model = cfg->model;
+    dev->odr_hz = cfg->odr_hz;
     dev->accel_fs_g = cfg->accel_fs_g;
     dev->gyro_fs_dps = cfg->gyro_fs_dps;
 
@@ -397,6 +399,84 @@ float lsm6ds_gyro_lsb_to_dps(lsm6ds_handle_t handle)
     case 1000: return 0.03500f;
     case 2000: return 0.07000f;
     default:   return 0.07000f;
+    }
+}
+
+static bool accel_fs_is_valid(uint8_t fs_g)
+{
+    return fs_g == 2 || fs_g == 4 || fs_g == 8 || fs_g == 16;
+}
+
+static bool gyro_fs_is_valid(uint16_t fs_dps)
+{
+    return fs_dps == 250 || fs_dps == 500 || fs_dps == 1000 || fs_dps == 2000;
+}
+
+esp_err_t lsm6ds_apply_config(lsm6ds_handle_t handle, uint16_t odr_hz,
+                              uint8_t accel_fs_g, uint16_t gyro_fs_dps)
+{
+    ESP_RETURN_ON_FALSE(handle, ESP_ERR_INVALID_ARG, TAG, "invalid handle");
+
+    int odr_code = encode_odr(odr_hz);
+    ESP_RETURN_ON_FALSE(odr_code >= 0, ESP_ERR_INVALID_ARG, TAG,
+                        "unsupported ODR %u Hz", (unsigned)odr_hz);
+    ESP_RETURN_ON_FALSE(accel_fs_is_valid(accel_fs_g), ESP_ERR_INVALID_ARG, TAG,
+                        "unsupported accel FS %u g", (unsigned)accel_fs_g);
+    ESP_RETURN_ON_FALSE(gyro_fs_is_valid(gyro_fs_dps), ESP_ERR_INVALID_ARG, TAG,
+                        "unsupported gyro FS %u dps", (unsigned)gyro_fs_dps);
+
+    /* Stop and flush the FIFO first: samples already queued were taken with the
+     * old range, so the host would scale them with the new coefficients. */
+    if (handle->fifo_enabled) {
+        ESP_RETURN_ON_ERROR(lsm6ds_write_reg(handle, REG_FIFO_CTRL4, FIFO_MODE_BYPASS),
+                            TAG, "fifo bypass failed");
+        vTaskDelay(pdMS_TO_TICKS(2));
+    }
+
+    uint8_t xl_fs = encode_accel_fs(handle->model, accel_fs_g);
+    uint8_t g_fs  = encode_gyro_fs(gyro_fs_dps);
+    uint8_t ctrl1_xl = (uint8_t)((odr_code << 4) | (xl_fs << 2));
+    uint8_t ctrl2_g  = (uint8_t)((odr_code << 4) | (g_fs << 2));
+
+    ESP_RETURN_ON_ERROR(lsm6ds_write_reg(handle, REG_CTRL1_XL, ctrl1_xl),
+                        TAG, "CTRL1_XL write failed");
+    ESP_RETURN_ON_ERROR(lsm6ds_write_reg(handle, REG_CTRL2_G, ctrl2_g),
+                        TAG, "CTRL2_G write failed");
+
+    if (handle->fifo_enabled) {
+        uint8_t bdr = (uint8_t)(((unsigned)odr_code << 4) | (unsigned)odr_code);
+        ESP_RETURN_ON_ERROR(lsm6ds_write_reg(handle, REG_FIFO_CTRL3, bdr),
+                            TAG, "FIFO_CTRL3 write failed");
+        ESP_RETURN_ON_ERROR(lsm6ds_write_reg(handle, REG_FIFO_CTRL4, FIFO_MODE_CONTINUOUS),
+                            TAG, "fifo restart failed");
+    }
+
+    /* Drop a half-assembled gyro/accel pair left over from the old config. */
+    handle->have_g = false;
+    handle->have_a = false;
+    handle->odr_hz = odr_hz;
+    handle->accel_fs_g = accel_fs_g;
+    handle->gyro_fs_dps = gyro_fs_dps;
+
+    ESP_LOGI(TAG, "Runtime config applied: ODR=%u Hz, Accel=%ug, Gyro=%udps",
+             (unsigned)odr_hz, (unsigned)accel_fs_g, (unsigned)gyro_fs_dps);
+    return ESP_OK;
+}
+
+void lsm6ds_get_config(lsm6ds_handle_t handle, uint16_t *odr_hz,
+                       uint8_t *accel_fs_g, uint16_t *gyro_fs_dps)
+{
+    if (!handle) {
+        return;
+    }
+    if (odr_hz) {
+        *odr_hz = handle->odr_hz;
+    }
+    if (accel_fs_g) {
+        *accel_fs_g = handle->accel_fs_g;
+    }
+    if (gyro_fs_dps) {
+        *gyro_fs_dps = handle->gyro_fs_dps;
     }
 }
 
