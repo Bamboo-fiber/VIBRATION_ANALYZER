@@ -14,6 +14,11 @@ CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 # Compiler optimization
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
+# Real-time transport: USB stream on boot, Wi-Fi UDP support compiled in.
+# Actual Wi-Fi on/off and credentials are runtime (NVS), pushed via `wifi`.
+CONFIG_IMU_USB_STREAM_DEFAULT_ON=y
+CONFIG_IMU_WIFI_ENABLE=y
+
 # LittleFS
 CONFIG_LITTLEFS_MAX_PARTITIONS=3
 CONFIG_LITTLEFS_CACHE_SIZE=512
