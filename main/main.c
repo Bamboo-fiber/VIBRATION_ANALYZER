@@ -218,6 +218,52 @@ static void wifi_command(const char *args)
     const char *rest = args + consumed;
     while (*rest == ' ') rest++;
 
+    /* Atomic push: wifi set ssid|pass|ip|port|batch|enable
+     * All six fields in one command so the transport applies once, avoiding
+     * repeated set_config() calls while STA is CONNECTING. '|' is the field
+     * separator; password may be empty but may not contain '|'. */
+    if (strcmp(key, "set") == 0) {
+        char buf[256] = {0};
+        strncpy(buf, rest, sizeof(buf) - 1);
+        size_t bl = strlen(buf);
+        while (bl > 0 && (buf[bl - 1] == '\r' || buf[bl - 1] == '\n')) {
+            buf[--bl] = '\0';
+        }
+        char *f[6] = {0};
+        int nf = 0;
+        char *p = buf;
+        f[nf++] = p;
+        while (*p && nf < 6) {
+            if (*p == '|') { *p = '\0'; f[nf++] = p + 1; }
+            p++;
+        }
+        if (nf != 6) {
+            printf("ERR wifi set: need ssid|pass|ip|port|batch|enable\r\n");
+            return;
+        }
+        uint32_t port = 0, batch = 0, en = 0;
+        bool ok = cfg_parse_u32(f[3], 65535, &port) &&
+                  cfg_parse_u32(f[4], 40, &batch) &&
+                  cfg_parse_u32(f[5], 1, &en) &&
+                  port >= 1 && batch >= 1 && *f[0] != '\0';
+        if (!ok) {
+            printf("ERR wifi set: bad port/batch/enable or empty ssid\r\n");
+            return;
+        }
+        snprintf(s_w_ssid, sizeof(s_w_ssid), "%s", f[0]);
+        snprintf(s_w_pass, sizeof(s_w_pass), "%s", f[1]);
+        snprintf(s_w_ip, sizeof(s_w_ip), "%s", f[2]);
+        s_w_port = (uint16_t)port;
+        s_w_batch = (uint16_t)batch;
+        s_w_en = (en != 0);
+        if (!wifi_apply()) return;
+        esp_err_t ret = cfg_save_nvs();
+        printf(ret == ESP_OK ? "OK wifi set applied\r\n" : "ERR wifi save: %s\r\n",
+               esp_err_to_name(ret));
+        cfg_print();
+        return;
+    }
+
     if (strcmp(key, "ssid") == 0 || strcmp(key, "pass") == 0 ||
         strcmp(key, "ip") == 0) {
         /* Empty password is valid for open networks; other keys need a value. */
@@ -421,6 +467,7 @@ static void print_help(void)
            "  cfg set <odr> <accfs> <gyrfs>   Set all three in one command\n"
            "  cfg reset              Restore the build-time defaults\n"
            "  wifi                   Show Wi-Fi UDP configuration\n"
+           "  wifi set a|b|c|p|n|e   Set all: ssid|pass|ip|port|batch|enable\n"
            "  wifi ssid <name>       Set SSID\n"
            "  wifi pass <password>   Set password\n"
            "  wifi ip <a.b.c.d>      UDP target host IP\n"

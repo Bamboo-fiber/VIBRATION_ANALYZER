@@ -17,6 +17,7 @@
 static const char *TAG = "wifi_udp";
 
 #define WIFI_CONNECTED_BIT  BIT0
+#define WIFI_IDLE_BIT       BIT1
 #define UDP_MAX_BATCH       40
 
 static EventGroupHandle_t s_wifi_ev = NULL;
@@ -24,6 +25,9 @@ static volatile bool s_wifi_connected = false;
 static volatile bool s_stream_enabled = false;
 static volatile bool s_initialized = false;
 static volatile uint8_t s_cfg_gen = 0;
+/* Set while we deliberately disconnect to change credentials; stops the
+ * handler from firing an immediate reconnect mid-reconfiguration. */
+static volatile bool s_reconfiguring = false;
 
 static char s_ssid[32] = {0};
 static char s_password[64] = {0};
@@ -38,7 +42,14 @@ static void wifi_event_handler(void *arg, esp_event_base_t base, int32_t id, voi
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         s_wifi_connected = false;
-        if (s_wifi_ev) xEventGroupClearBits(s_wifi_ev, WIFI_CONNECTED_BIT);
+        if (s_wifi_ev) {
+            xEventGroupClearBits(s_wifi_ev, WIFI_CONNECTED_BIT);
+            xEventGroupSetBits(s_wifi_ev, WIFI_IDLE_BIT);
+        }
+        if (s_reconfiguring) {
+            /* We are mid credential change; do not reconnect here. */
+            return;
+        }
         ESP_LOGW(TAG, "Wi-Fi disconnected, reconnecting...");
         esp_wifi_connect();
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
@@ -132,14 +143,17 @@ esp_err_t wifi_udp_apply_config(const wifi_udp_config_t *cfg)
     uint16_t batch = cfg->batch_frames ? cfg->batch_frames : 20;
     if (batch > UDP_MAX_BATCH) batch = UDP_MAX_BATCH;
 
+    /* Detect credential changes BEFORE overwriting the stored values. Target
+     * IP/port/batch are consumed by the TX task via s_cfg_gen and never touch
+     * the Wi-Fi driver, so they can be pushed safely at any time. */
+    const char *new_pass = cfg->password ? cfg->password : "";
+    bool creds_changed = (strcmp(s_ssid, cfg->ssid) != 0) ||
+                         (strcmp(s_password, new_pass) != 0);
+
     strncpy(s_ssid, cfg->ssid, sizeof(s_ssid) - 1);
     s_ssid[sizeof(s_ssid) - 1] = '\0';
-    if (cfg->password) {
-        strncpy(s_password, cfg->password, sizeof(s_password) - 1);
-        s_password[sizeof(s_password) - 1] = '\0';
-    } else {
-        s_password[0] = '\0';
-    }
+    strncpy(s_password, new_pass, sizeof(s_password) - 1);
+    s_password[sizeof(s_password) - 1] = '\0';
     strncpy(s_target_ip, cfg->target_ip, sizeof(s_target_ip) - 1);
     s_target_ip[sizeof(s_target_ip) - 1] = '\0';
     s_target_port = port;
@@ -169,24 +183,42 @@ esp_err_t wifi_udp_apply_config(const wifi_udp_config_t *cfg)
         s_initialized = true;
     }
 
-    wifi_config_t sta_cfg = {0};
-    strncpy((char *)sta_cfg.sta.ssid, s_ssid, sizeof(sta_cfg.sta.ssid) - 1);
-    strncpy((char *)sta_cfg.sta.password, s_password, sizeof(sta_cfg.sta.password) - 1);
-
-    esp_err_t ret = esp_wifi_set_mode(WIFI_MODE_STA);
-    if (ret != ESP_OK) return ret;
-    ret = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-    if (ret != ESP_OK) return ret;
-
     if (!s_wifi_started) {
+        /* First time: configure STA and start. esp_wifi_set_config is only
+         * legal before/while idle, which is guaranteed on the first call. */
+        wifi_config_t sta_cfg = {0};
+        strncpy((char *)sta_cfg.sta.ssid, s_ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        strncpy((char *)sta_cfg.sta.password, s_password, sizeof(sta_cfg.sta.password) - 1);
+        esp_err_t ret = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (ret != ESP_OK) return ret;
+        ret = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+        if (ret != ESP_OK) return ret;
         ret = esp_wifi_start();
         if (ret != ESP_OK) return ret;
         s_wifi_started = true;
-    } else {
-        /* Credentials changed: reconnect with the new ones. */
+    } else if (creds_changed) {
+        /* Credentials changed while Wi-Fi is already running: we MUST wait for
+         * the driver to leave CONNECTING before calling set_config, otherwise
+         * it returns ESP_ERR_WIFI_STATE (the exact error seen in the field). */
+        s_reconfiguring = true;
         esp_wifi_disconnect();
+        if (s_wifi_ev) {
+            xEventGroupWaitBits(s_wifi_ev, WIFI_IDLE_BIT, pdTRUE, pdFALSE,
+                                pdMS_TO_TICKS(2000));
+        }
+        wifi_config_t sta_cfg = {0};
+        strncpy((char *)sta_cfg.sta.ssid, s_ssid, sizeof(sta_cfg.sta.ssid) - 1);
+        strncpy((char *)sta_cfg.sta.password, s_password, sizeof(sta_cfg.sta.password) - 1);
+        esp_err_t ret = esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+        s_reconfiguring = false;
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "set_config after reconnect failed: %s", esp_err_to_name(ret));
+            return ret;
+        }
         esp_wifi_connect();
     }
+    /* Else: only destination / batch changed. TX task already picked it up
+     * through s_cfg_gen; no Wi-Fi driver call at all. */
 
     ESP_LOGI(TAG, "runtime config applied -> %s:%u (batch=%u, ssid=%s)",
              s_target_ip, s_target_port, s_batch_frames, s_ssid);
